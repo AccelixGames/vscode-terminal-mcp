@@ -21,6 +21,20 @@ export async function handleTerminalSendInput(
     };
   }
 
+  // Security: validate input against blocklist (same as exec/run)
+  const validation = sessionManager.validateCommand(input.input);
+  if (!validation.valid) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Input blocked: ${validation.reason}`,
+        },
+      ],
+      isError: true,
+    };
+  }
+
   session.sendInput(input.input, input.pressEnter ?? true);
 
   return {

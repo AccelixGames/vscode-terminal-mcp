@@ -14,23 +14,46 @@ import * as os from "os";
 
 import * as fs from "fs";
 
-function getSocketPath(): string {
+interface DiscoveryInfo {
+  socketPath: string;
+  tokenPath?: string;
+}
+
+function getDiscoveryInfo(): DiscoveryInfo {
   const tmpDir = os.tmpdir();
-  // Read the discovery file written by the extension to find the correct socket
   const discoveryPath = path.join(tmpDir, "vscode-terminal-mcp.discovery");
   try {
-    const socketPath = fs.readFileSync(discoveryPath, "utf8").trim();
-    if (socketPath && fs.existsSync(socketPath)) {
-      return socketPath;
+    const content = fs.readFileSync(discoveryPath, "utf8").trim();
+    // Try new JSON format first
+    try {
+      const parsed = JSON.parse(content);
+      if (parsed.socketPath && fs.existsSync(parsed.socketPath)) {
+        return parsed;
+      }
+    } catch {
+      // Legacy format: plain socket path string
+      if (content && fs.existsSync(content)) {
+        return { socketPath: content };
+      }
     }
   } catch {
     // Fall through to default
   }
-  // Fallback to legacy path
-  return path.join(tmpDir, "vscode-terminal-mcp.sock");
+  return { socketPath: path.join(tmpDir, "vscode-terminal-mcp.sock") };
 }
 
-const SOCKET_PATH = getSocketPath();
+function readAuthToken(tokenPath?: string): string | undefined {
+  if (!tokenPath) return undefined;
+  try {
+    return fs.readFileSync(tokenPath, "utf8").trim();
+  } catch {
+    return undefined;
+  }
+}
+
+const discovery = getDiscoveryInfo();
+const SOCKET_PATH = discovery.socketPath;
+const AUTH_TOKEN = readAuthToken(discovery.tokenPath);
 const RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_ATTEMPTS = 30;
 
@@ -65,10 +88,35 @@ class StdioToIpcBridge {
     return new Promise((resolve, reject) => {
       const attempt = () => {
         this.socket = net.createConnection(SOCKET_PATH, () => {
-          this.connected = true;
           this.reconnectAttempts = 0;
-          this.setupSocketListeners();
-          resolve();
+
+          // Perform auth handshake if token is available
+          if (AUTH_TOKEN) {
+            this.socket!.write(JSON.stringify({ type: "auth", token: AUTH_TOKEN }) + "\n");
+
+            // Wait for auth response before marking as connected
+            const onAuthData = (data: Buffer) => {
+              try {
+                const response = JSON.parse(data.toString().trim());
+                if (response.type === "auth" && response.status === "ok") {
+                  this.socket!.removeListener("data", onAuthData);
+                  this.connected = true;
+                  this.setupSocketListeners();
+                  resolve();
+                } else {
+                  reject(new Error("IPC auth denied by extension host"));
+                }
+              } catch {
+                reject(new Error("Invalid auth response from extension host"));
+              }
+            };
+            this.socket!.on("data", onAuthData);
+          } else {
+            // No token — legacy mode (unpatched extension)
+            this.connected = true;
+            this.setupSocketListeners();
+            resolve();
+          }
         });
 
         this.socket.on("error", (err) => {
